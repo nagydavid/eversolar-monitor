@@ -187,9 +187,6 @@ if ( $config->configFile eq '' ) {
 $config->file( $config->configFile );
 pmu_log( "Severity 1, Configfile is: " . $config->configFile );
 
-# Introduce a static variable to check if it's the first run
-my $first_run = 1;
-
 
 %CTRL_FUNC_CODES = (
     "REGISTER" => {    # CONTROL CODE 0x10
@@ -968,6 +965,30 @@ if ( $config->web_server_enabled ) {
 }
 
 ###############################################################################
+## Publish zero for the live power/current values of an inverter that went
+## offline (e.g. at sunset), so Home Assistant does not keep showing the last
+## daytime reading all night. Energy counters are left untouched.
+###############################################################################
+
+our %seen_serials;
+
+sub mqtt_publish_offline {
+    my ($serial) = @_;
+    return unless ( $config->mqtt_enabled && $serial );
+
+    my $mqtt_host         = $config->mqtt_host;
+    my $mqtt_port         = $config->mqtt_port;
+    my $mqtt_user         = $config->mqtt_user;
+    my $mqtt_password     = $config->mqtt_password;
+    my $mqtt_topic_prefix = $config->mqtt_topic_prefix;
+
+    foreach my $k ( "pac", "iac", "ipv" ) {
+        `mosquitto_pub -h $mqtt_host -p $mqtt_port -u "$mqtt_user" -P "$mqtt_password" -q 1 -r -t '$mqtt_topic_prefix/$serial/$k' -m '0'`;
+    }
+    pmu_log("Severity 2, MQTT published offline values (pac/iac/ipv = 0) for $serial");
+}
+
+###############################################################################
 ##
 ##
 ##
@@ -1022,6 +1043,21 @@ while (42) {
         # Not too aggressive
         $sleep_time_cnt = $sleep_time_cnt + 1;
         
+        # No inverter answered the first round (inverter is off, e.g. at night,
+        # or the script restarted after sunset): zero the live values once.
+        if ( $sleep_time_cnt == 5 ) {
+            my %offline = %seen_serials;
+            my $sth = $dbh->prepare("select distinct serial_number from daily limit 10");
+            if ( $sth && $sth->execute() ) {
+                while ( my $row = $sth->fetchrow_arrayref() ) {
+                    $offline{ @$row[0] } = 1;
+                }
+                $sth->finish();
+            }
+            mqtt_publish_offline($_) foreach ( keys %offline );
+            pmu_log( "Severity 2, inverter offline, zeroed live values for " . scalar( keys %offline ) . " known inverter(s)" );
+        }
+
         # Sleep only after 4 tries
         if ( $sleep_time_cnt >= 5) {
             $sleep_time = 10 * floor($sleep_time_cnt / 5);
@@ -1289,6 +1325,7 @@ while (42) {
                 my $mqtt_inverter_model = $config->mqtt_inverter_model;
 
                 my $mqtt_serial = $inverters{$inverter}{'serial'};
+                $seen_serials{$mqtt_serial} = 1;
                 my $cmd;
                 pmu_log("Severity 3: MQTT Config info is read");
 
@@ -1349,11 +1386,17 @@ while (42) {
                         $config_data{'name'} = "PV Last 365 Days Production";
                         $config_data{'unit_of_measurement'} = "kWh";
                         $config_data{'device_class'} = "energy";
+                        # Fix: Changed state_class for energy device class
+                        $config_data{'state_class'} = "total";
+                        # Remove default state_class which is incompatible
+                        delete $config_data{'state_class'};
                     } elsif ($_[0] eq "total_daykwh") {
                         $config_data{'icon'} = "mdi:solar-power";
                         $config_data{'name'} = "PV Total Energy Today";
                         $config_data{'unit_of_measurement'} = "kWh";
                         $config_data{'device_class'} = "energy";
+                        # Fix: Changed state_class for energy device class
+                        $config_data{'state_class'} = "total";
                     } elsif ($_[0] eq "e_total") {
                         $config_data{'icon'} = "mdi:solar-power";
                         $config_data{'name'} = "PV Total Energy Production";
@@ -1413,10 +1456,14 @@ while (42) {
                         $config_data{'icon'} = "mdi:update";
                         $config_data{'name'} = "PV Updated At";
                         $config_data{'device_class'} = "timestamp";
+                        # Fix: Remove state_class for timestamp device class
+                        delete $config_data{'state_class'};
                     } elsif ($_[0] eq "connected") {
                         $config_data{'icon'} = "mdi:connection";
                         $config_data{'name'} = "PV Connected At";
                         $config_data{'device_class'} = "timestamp";
+                        # Fix: Remove state_class for timestamp device class
+                        delete $config_data{'state_class'};
                     } else {
                         print "$_[0] - No data passed, or hash is corrupted";
                         pmu_log("Severity 1: $_[0] - No data passed, or hash is corrupted");
@@ -1430,20 +1477,27 @@ while (42) {
                     return encode_json \%config_hash;
                 }
 
-                # Only publish configuration on first run
-                if ($first_run) {
+                my $inverter_connected = $inverters{$inverter}{'connected'};
+
+                # Only publish configuration when the inverter is connected
+                if (!defined $last_connected) {
+                    $last_connected = strftime("%Y-%m-%d %H:%M:%S", localtime());
+                }
+
+                if ($inverters{$inverter}{'connected'} ne $last_connected) {
                     while (my ($k, $v) = each %mqtt_data) {
                         if ($config->mqtt_ha_discovery) {
                             my $config_send = jsonify_config(ha_disc_config($k));
-                            $cmd = `mosquitto_pub -h $mqtt_host -p $mqtt_port -u "$mqtt_user" -P "$mqtt_password" -q 0 -t 'homeassistant/sensor/$mqtt_topic_prefix/$mqtt_serial\_$k/config' -m '$config_send'`;
+                            $cmd = `mosquitto_pub -h $mqtt_host -p $mqtt_port -u "$mqtt_user" -P "$mqtt_password" -q 0 -r -t 'homeassistant/sensor/$mqtt_topic_prefix/$mqtt_serial\_$k/config' -m '$config_send'`;
                             chomp $cmd;
                             sleep 0.5;
                             pmu_log("Severity 3: MQTT ${k}'s HA configuration is published");
                         }
                     }
-                    $first_run = 0;
+                    $last_connected = $inverters{$inverter}{'connected'};
+                    pmu_log("Severity 3: Updated timestamp for connected status ${last_connected}");
                 }
-
+                
                 # Publishing Sensor Entity State Messages
                 keys %mqtt_data;
                 while (my ($k, $v) = each %mqtt_data) {
@@ -1457,7 +1511,6 @@ while (42) {
 
                     $cmd = `mosquitto_pub -h $mqtt_host -p $mqtt_port -u "$mqtt_user" -P "$mqtt_password" -q 1 -t '$mqtt_topic_prefix/$mqtt_serial/$k' -m '$v'`;
                     chomp $cmd;
-                    sleep 0.5;
                     pmu_log("Severity 3: MQTT ${k} = ${v} is published");
                 }
 
@@ -1694,6 +1747,9 @@ while (42) {
                     
                 pmu_log("Severity 4, daily store insert statement: $stmt");
                 pmu_log("Severity 2, daily stored because inverter removed");
+
+                # tell Home Assistant the inverter produces nothing now
+                mqtt_publish_offline( $inverters{$inverter}{"serial"} );
 
                 # forget about the inverter
                 delete $inverters{$inverter};

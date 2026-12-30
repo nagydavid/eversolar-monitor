@@ -1,2 +1,4 @@
 .vscode/settings.json
 test*
+# local config with credentials (see eversolar.ini.example)
+eversolar.ini
